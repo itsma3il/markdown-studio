@@ -6,7 +6,8 @@
  * No DOM or Vue coupling so this module can be imported directly in Node tests.
  */
 
-export const SHARE_API_URL = "";
+export const SHARE_API_URL = "https://drop.mousdik.me";
+export const SHARE_TURNSTILE_SITE_KEY = "0x4AAAAAAG34MEa5o00YtHHI";
 
 export const SHARE_HASH_PREFIX = "#share=";
 export const SHARE_CODEC_DEFLATE = "v1";
@@ -18,11 +19,43 @@ export const SHARE_WARN_URL_LENGTH = 8000;
 export const SHARE_MAX_URL_LENGTH = 32000;
 export const SHARE_MAX_DECOMPRESSED_BYTES = 512 * 1024;
 
+export const DROP_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789";
+export const DROP_CODE_LENGTH = 6;
+export const DROP_MAX_PAYLOAD_BYTES = 100 * 1024;
+export const DROP_DEFAULT_TTL_SECONDS = 600;
+
+const DROP_CODE_REGEX = new RegExp(`^[${DROP_CODE_ALPHABET}]{${DROP_CODE_LENGTH}}$`);
+const DROP_CODE_FILTER_REGEX = new RegExp(`[^${DROP_CODE_ALPHABET}]`, "g");
+
 const MAX_SHARED_NAME_LENGTH = 120;
 const BASE64_CHUNK_SIZE = 8192;
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder("utf-8", { fatal: true });
 
 export function isRemoteShareConfigured(apiUrl = SHARE_API_URL) {
   return Boolean(String(apiUrl || "").trim());
+}
+
+export function normalizeDropCode(input) {
+  return String(input || "")
+    .toUpperCase()
+    .replace(/[\s-]+/g, "");
+}
+
+export function sanitizeDropCodeInput(input) {
+  return normalizeDropCode(input)
+    .replace(DROP_CODE_FILTER_REGEX, "")
+    .slice(0, DROP_CODE_LENGTH);
+}
+
+export function isValidDropCode(input) {
+  return DROP_CODE_REGEX.test(normalizeDropCode(input));
+}
+
+export function formatDropCode(input) {
+  const clean = sanitizeDropCodeInput(input);
+  if (clean.length <= 3) return clean;
+  return `${clean.slice(0, 3)}-${clean.slice(3)}`;
 }
 
 function cleanImageAlt(alt) {
@@ -272,8 +305,7 @@ export async function encodeSharePayload(
   }
   envelope.c = String(content ?? "");
 
-  const encoder = new TextEncoder();
-  const utf8Bytes = encoder.encode(JSON.stringify(envelope));
+  const utf8Bytes = TEXT_ENCODER.encode(JSON.stringify(envelope));
 
   let payloadBytes = utf8Bytes;
   let codec = SHARE_CODEC_PLAIN;
@@ -372,18 +404,8 @@ function sanitizeSharedTheme(theme, validThemes) {
   return candidate;
 }
 
-export async function decodeShareHash(hashString, options = {}) {
-  const parsed = parseShareHash(hashString);
-  if (!parsed) return null;
-  if (parsed.error) {
-    return {
-      ok: false,
-      code: parsed.error,
-      message: parsed.message,
-    };
-  }
-
-  if (parsed.codec === "r1") {
+export async function decodeSharePayload(codec, encodedPayload, options = {}) {
+  if (codec === "r1") {
     return {
       ok: false,
       code: "REMOTE_UNCONFIGURED",
@@ -391,7 +413,7 @@ export async function decodeShareHash(hashString, options = {}) {
     };
   }
 
-  if (parsed.codec !== SHARE_CODEC_DEFLATE && parsed.codec !== SHARE_CODEC_PLAIN) {
+  if (codec !== SHARE_CODEC_DEFLATE && codec !== SHARE_CODEC_PLAIN) {
     return {
       ok: false,
       code: "UNSUPPORTED_VERSION",
@@ -400,10 +422,10 @@ export async function decodeShareHash(hashString, options = {}) {
   }
 
   try {
-    const rawBytes = base64UrlToBytes(parsed.payload);
+    const rawBytes = base64UrlToBytes(encodedPayload);
     let jsonBytes = rawBytes;
 
-    if (parsed.codec === SHARE_CODEC_DEFLATE) {
+    if (codec === SHARE_CODEC_DEFLATE) {
       if (typeof DecompressionStream !== "function") {
         return {
           ok: false,
@@ -421,7 +443,7 @@ export async function decodeShareHash(hashString, options = {}) {
       };
     }
 
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(jsonBytes);
+    const text = TEXT_DECODER.decode(jsonBytes);
     const data = JSON.parse(text);
 
     if (!data || typeof data !== "object" || data.v !== SHARE_PAYLOAD_VERSION || typeof data.c !== "string") {
@@ -457,6 +479,207 @@ export async function decodeShareHash(hashString, options = {}) {
       ok: false,
       code: "INVALID_PAYLOAD",
       message: "This share link is invalid or truncated.",
+    };
+  }
+}
+
+export async function decodeShareHash(hashString, options = {}) {
+  const parsed = parseShareHash(hashString);
+  if (!parsed) return null;
+  if (parsed.error) {
+    return {
+      ok: false,
+      code: parsed.error,
+      message: parsed.message,
+    };
+  }
+  return decodeSharePayload(parsed.codec, parsed.payload, options);
+}
+
+function normalizeApiBaseUrl(apiUrl) {
+  return String(apiUrl || "").trim().replace(/\/+$/, "");
+}
+
+export async function createShortCodeDrop(
+  { name = "", renderTheme = "default", content = "" } = {},
+  options = {},
+) {
+  const apiUrl = normalizeApiBaseUrl(options.apiUrl ?? SHARE_API_URL);
+  if (!isRemoteShareConfigured(apiUrl)) {
+    return {
+      ok: false,
+      code: "NOT_CONFIGURED",
+      fallbackToLink: true,
+      message: "Short-code server is not configured.",
+    };
+  }
+
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
+  if (typeof fetchImpl !== "function") {
+    return {
+      ok: false,
+      code: "FETCH_UNAVAILABLE",
+      fallbackToLink: true,
+      message: "Network requests are unavailable in this environment.",
+    };
+  }
+
+  try {
+    const prepared = options.skipImageSanitize
+      ? { markdown: String(content ?? ""), strippedCount: 0, strippedImages: [] }
+      : prepareMarkdownForShare(content);
+
+    const encoded = await encodeSharePayload(
+      { name, renderTheme, content: prepared.markdown },
+      options,
+    );
+
+    const bodyJson = JSON.stringify({
+      payload: encoded.encoded,
+      codec: encoded.codec,
+      ttlSeconds: options.ttlSeconds ?? DROP_DEFAULT_TTL_SECONDS,
+      burnAfterRead: options.burnAfterRead !== false,
+      turnstileToken: options.turnstileToken || "",
+    });
+
+    const bodyBytes = TEXT_ENCODER.encode(bodyJson).length;
+    if (bodyBytes > DROP_MAX_PAYLOAD_BYTES) {
+      return {
+        ok: false,
+        code: "PAYLOAD_TOO_LARGE",
+        fallbackToLink: true,
+        message: "Document exceeds the 100 KB short-code limit.",
+      };
+    }
+
+    const resp = await fetchImpl(`${apiUrl}/v1/drops`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: bodyJson,
+    });
+
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch {
+      data = null;
+    }
+
+    if (!resp.ok) {
+      const code =
+        resp.status === 429
+          ? "RATE_LIMITED"
+          : resp.status === 413
+            ? "PAYLOAD_TOO_LARGE"
+            : resp.status === 403
+              ? "FORBIDDEN"
+              : "SERVER_ERROR";
+      return {
+        ok: false,
+        code,
+        fallbackToLink: true,
+        message: data?.error || `Short-code server returned ${resp.status}.`,
+      };
+    }
+
+    return {
+      ok: true,
+      code: data.code,
+      formattedCode: data.formattedCode || formatDropCode(data.code),
+      expiresAt: data.expiresAt,
+      ttlSeconds: data.ttlSeconds ?? DROP_DEFAULT_TTL_SECONDS,
+      burnAfterRead: Boolean(data.burnAfterRead),
+      strippedImagesCount: prepared.strippedCount,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      code: "NETWORK_ERROR",
+      fallbackToLink: true,
+      message: err?.message || "Could not reach the short-code server.",
+    };
+  }
+}
+
+export async function fetchShortCodeDrop(codeInput, options = {}) {
+  const code = normalizeDropCode(codeInput);
+  if (!isValidDropCode(code)) {
+    return {
+      ok: false,
+      code: "INVALID_CODE",
+      message: "Enter a valid 6-character code.",
+    };
+  }
+
+  const apiUrl = normalizeApiBaseUrl(options.apiUrl ?? SHARE_API_URL);
+  if (!isRemoteShareConfigured(apiUrl)) {
+    return {
+      ok: false,
+      code: "NOT_CONFIGURED",
+      message: "Short-code server is not configured.",
+    };
+  }
+
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
+  if (typeof fetchImpl !== "function") {
+    return {
+      ok: false,
+      code: "FETCH_UNAVAILABLE",
+      message: "Network requests are unavailable in this environment.",
+    };
+  }
+
+  try {
+    const resp = await fetchImpl(`${apiUrl}/v1/drops/${encodeURIComponent(code)}`, {
+      method: "GET",
+    });
+
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch {
+      data = null;
+    }
+
+    if (resp.status === 404) {
+      return {
+        ok: false,
+        code: "NOT_FOUND",
+        message: "Drop not found or expired.",
+      };
+    }
+    if (resp.status === 429) {
+      return {
+        ok: false,
+        code: "RATE_LIMITED",
+        message: data?.error || "Too many failed attempts. Please wait and try again.",
+      };
+    }
+    if (!resp.ok || !data?.payload) {
+      return {
+        ok: false,
+        code: "SERVER_ERROR",
+        message: data?.error || "Could not open this short code.",
+      };
+    }
+
+    const decoded = await decodeSharePayload(data.codec || "v1", data.payload, {
+      validThemes: options.validThemes,
+      maxDecompressedBytes: options.maxDecompressedBytes,
+    });
+    if (!decoded.ok) return decoded;
+
+    return {
+      ok: true,
+      doc: decoded.doc,
+      burned: Boolean(data.burned),
+      expiresAt: data.expiresAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      code: "NETWORK_ERROR",
+      message: err?.message || "Could not reach the short-code server.",
     };
   }
 }

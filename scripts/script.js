@@ -13,13 +13,20 @@ import { createEditor } from "./editor.js";
 import { createMermaidRenderer } from "./preview/mermaid-renderer.js";
 import {
   SHARE_API_URL,
+  SHARE_TURNSTILE_SITE_KEY,
   SHARE_QR_MAX_URL_LENGTH,
   SHARE_WARN_URL_LENGTH,
   SHARE_MAX_URL_LENGTH,
+  DROP_CODE_LENGTH,
   isRemoteShareConfigured,
+  sanitizeDropCodeInput,
+  formatDropCode,
+  isValidDropCode,
   buildShareUrl,
   decodeShareHash,
   buildQrSvgDataUrl,
+  createShortCodeDrop,
+  fetchShortCodeDrop,
 } from "./share.js";
 import {
   openDB,
@@ -584,6 +591,7 @@ window.copyCode = function (btn) {
 };
 
 function resolvePreviewImages(container, imageMap) {
+  if (!imageMap || !Object.keys(imageMap).length) return;
   container.querySelectorAll("img[src]").forEach((img) => {
     const src = img.getAttribute("src") || "";
     const normalized = src.replace(/^\.\//, "");
@@ -592,12 +600,15 @@ function resolvePreviewImages(container, imageMap) {
       decoded = decodeURIComponent(normalized);
     } catch {}
     const mapped =
-      imageMap?.[src] ||
-      imageMap?.[normalized] ||
-      imageMap?.[decoded] ||
-      imageMap?.[decoded.replace(/^\.\//, "")];
+      imageMap[src] ||
+      imageMap[normalized] ||
+      imageMap[decoded] ||
+      imageMap[decoded.replace(/^\.\//, "")];
     if (mapped) {
-      img.src = mapped;
+      if (img.dataset.resolvedSrc !== mapped) {
+        img.src = mapped;
+        img.dataset.resolvedSrc = mapped;
+      }
       img.dataset.path = decoded;
     }
   });
@@ -1300,6 +1311,40 @@ createApp({
     const showHistory = ref(false);
     const showShareModal = ref(false);
     const shareUrlInputRef = ref(null);
+    const shareApiUrl = ref(SHARE_API_URL);
+    const shareTurnstileSiteKey = ref(SHARE_TURNSTILE_SITE_KEY);
+    const settingsShareApiUrl = ref("");
+    const settingsShareTurnstileSiteKey = ref("");
+    const remoteShareEnabled = computed(() =>
+      isRemoteShareConfigured(shareApiUrl.value),
+    );
+    const shareTab = ref("link");
+    const dropState = ref({
+      loading: false,
+      code: "",
+      formattedCode: "",
+      expiresAt: 0,
+      remainingSeconds: 0,
+      burnAfterRead: true,
+      strippedImagesCount: 0,
+      error: "",
+      fallbackToLink: false,
+    });
+    let dropCountdownTimer = null;
+    const dropCountdownLabel = computed(() => {
+      const secs = Math.max(0, Number(dropState.value.remainingSeconds) || 0);
+      if (secs <= 0) return "Expired";
+      const mm = String(Math.floor(secs / 60)).padStart(2, "0");
+      const ss = String(secs % 60).padStart(2, "0");
+      return `${mm}:${ss}`;
+    });
+    const showOpenCodeModal = ref(false);
+    const openCodeInputRef = ref(null);
+    const openCodeState = ref({
+      raw: "",
+      loading: false,
+      error: "",
+    });
     const shareState = ref({
       loading: false,
       url: "",
@@ -1324,6 +1369,8 @@ createApp({
       name: "shared-note.md",
       renderTheme: "default",
       content: "",
+      burned: false,
+      viaDrop: false,
     });
     const showPosterBuilder = ref(false);
     const posterPreviewRef = ref(null);
@@ -1897,10 +1944,34 @@ createApp({
       });
     }
 
+    const PREVIEW_DEBOUNCE_MS = 120;
+    const MAX_SEGMENT_CACHE_ENTRIES = 200;
+    const segmentHtmlCache = new Map();
+    const debouncedPreviewContent = ref("");
+    let debouncedPreviewTimer = null;
+    let renderGeneration = 0;
+    let hydratingImages = false;
+    let editorScrollRaf = null;
+    let previewScrollRaf = null;
+
+    function flushPreviewContent(text) {
+      clearTimeout(debouncedPreviewTimer);
+      debouncedPreviewTimer = null;
+      debouncedPreviewContent.value = text ?? currentContent.value ?? "";
+    }
+
     function renderMarkdownToHtml(markdown, varOverrides = null) {
       try {
         if (!window.marked) return "<p>Loading...</p>";
         let src = renderTemplateVariables(markdown || "", varOverrides || {});
+        const cacheKey = src;
+        const canCache = Boolean(window.katex);
+        if (canCache && segmentHtmlCache.has(cacheKey)) {
+          const cached = segmentHtmlCache.get(cacheKey);
+          segmentHtmlCache.delete(cacheKey);
+          segmentHtmlCache.set(cacheKey, cached);
+          return cached;
+        }
         const mathBlocks = [];
         const qcm = extractQcmBlocks(src);
         src = qcm.source;
@@ -1944,6 +2015,13 @@ createApp({
           html = html.replace(widget.placeholder, widget.html);
         });
 
+        if (canCache) {
+          segmentHtmlCache.set(cacheKey, html);
+          while (segmentHtmlCache.size > MAX_SEGMENT_CACHE_ENTRIES) {
+            const firstKey = segmentHtmlCache.keys().next().value;
+            segmentHtmlCache.delete(firstKey);
+          }
+        }
         return html;
       } catch (error) {
         return renderPreviewErrorHtml(error);
@@ -1990,7 +2068,7 @@ createApp({
     }
 
     const previewSegments = computed(() =>
-      splitPreviewSource(currentContent.value || ""),
+      splitPreviewSource(debouncedPreviewContent.value || ""),
     );
 
     const sharedPreviewSegments = computed(() =>
@@ -2024,16 +2102,32 @@ createApp({
       previewSegments.value.map((segment) => segment.html).join(""),
     );
 
-    const wordCount = computed(
-      () =>
-        (currentContent.value || "").trim().split(/\s+/).filter(Boolean).length,
-    );
+    const wordCount = computed(() => {
+      const text = debouncedPreviewContent.value || "";
+      let count = 0;
+      let inWord = false;
+      for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        const isSpace = code <= 32 || code === 160;
+        if (isSpace) inWord = false;
+        else if (!inWord) {
+          inWord = true;
+          count++;
+        }
+      }
+      return count;
+    });
 
     const charCount = computed(() => (currentContent.value || "").length);
 
-    const lineCount = computed(
-      () => (currentContent.value || "").split("\n").length,
-    );
+    const lineCount = computed(() => {
+      const text = debouncedPreviewContent.value || "";
+      let count = 1;
+      for (let i = 0; i < text.length; i++) {
+        if (text.charCodeAt(i) === 10) count++;
+      }
+      return count;
+    });
 
     const readTime = computed(() =>
       Math.max(1, Math.round(wordCount.value / 200)),
@@ -2041,7 +2135,7 @@ createApp({
 
     const headings = computed(() => {
       const h = [];
-      const lines = (currentContent.value || "").split("\n");
+      const lines = (debouncedPreviewContent.value || "").split("\n");
       for (const line of lines) {
         const m = line.match(/^(#{1,6})\s+(.+)/);
         if (m) {
@@ -2668,6 +2762,7 @@ createApp({
         if (idx >= 0) files.value[idx] = file;
         else files.value.push(file);
         syncToEditor(file.content);
+        flushPreviewContent(file.content);
         applyFileStyle(file.style);
       }
       editingBlockIdx.value = -1;
@@ -2928,6 +3023,11 @@ createApp({
       settingsLineHeight.value = await getSetting("lineHeight", 1.7);
       settingsWordWrap.value = await getSetting("wordWrap", true);
       settingsSpellcheck.value = await getSetting("spellcheck", false);
+      settingsShareApiUrl.value = await getSetting("shareApiUrl", "");
+      settingsShareTurnstileSiteKey.value = await getSetting(
+        "shareTurnstileSiteKey",
+        "",
+      );
       showSettings.value = true;
     }
 
@@ -2939,8 +3039,20 @@ createApp({
       await setSetting("lineHeight", settingsLineHeight.value);
       await setSetting("wordWrap", settingsWordWrap.value);
       await setSetting("spellcheck", settingsSpellcheck.value);
+      const nextApiUrl = String(settingsShareApiUrl.value || "").trim();
+      const nextSiteKey = String(settingsShareTurnstileSiteKey.value || "").trim();
+      await setSetting("shareApiUrl", nextApiUrl);
+      await setSetting("shareTurnstileSiteKey", nextSiteKey);
 
       // apply
+      shareApiUrl.value =
+        nextApiUrl ||
+        window.__MD_STUDIO_SHARE_CONFIG__?.apiUrl ||
+        SHARE_API_URL;
+      shareTurnstileSiteKey.value =
+        nextSiteKey ||
+        window.__MD_STUDIO_SHARE_CONFIG__?.turnstileSiteKey ||
+        SHARE_TURNSTILE_SITE_KEY;
       setAutosaveDelay(settingsAutosaveDelay.value);
       snapshotFreq.value = settingsSnapshotFreq.value;
       editorFontSize.value = settingsEditorFontSize.value;
@@ -2964,8 +3076,111 @@ createApp({
       return `${(value / 1024).toFixed(1)} KB`;
     }
 
+    function clearDropCountdown() {
+      if (dropCountdownTimer) {
+        clearInterval(dropCountdownTimer);
+        dropCountdownTimer = null;
+      }
+    }
+
+    function startDropCountdown(expiresAt) {
+      clearDropCountdown();
+      const update = () => {
+        const remaining = Math.max(0, Math.ceil((Number(expiresAt) - Date.now()) / 1000));
+        dropState.value.remainingSeconds = remaining;
+        if (remaining <= 0) clearDropCountdown();
+      };
+      update();
+      dropCountdownTimer = setInterval(update, 1000);
+    }
+
+    function resetDropState() {
+      clearDropCountdown();
+      dropState.value = {
+        loading: false,
+        code: "",
+        formattedCode: "",
+        expiresAt: 0,
+        remainingSeconds: 0,
+        burnAfterRead: dropState.value.burnAfterRead !== false,
+        strippedImagesCount: 0,
+        error: "",
+        fallbackToLink: false,
+      };
+    }
+
+    let turnstileScriptPromise = null;
+    function loadTurnstileScript() {
+      if (window.turnstile) return Promise.resolve(window.turnstile);
+      if (turnstileScriptPromise) return turnstileScriptPromise;
+      turnstileScriptPromise = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+        script.async = true;
+        script.defer = true;
+        script.onload = () => resolve(window.turnstile);
+        script.onerror = () => {
+          turnstileScriptPromise = null;
+          reject(new Error("Could not load Turnstile verification."));
+        };
+        document.head.appendChild(script);
+      });
+      return turnstileScriptPromise;
+    }
+
+    async function getTurnstileToken(siteKey) {
+      const cleanKey = String(siteKey || "").trim();
+      if (!cleanKey) return "";
+      const turnstile = await loadTurnstileScript();
+      return new Promise((resolve, reject) => {
+        const container = document.createElement("div");
+        container.style.cssText = "position:fixed;width:0;height:0;overflow:hidden;opacity:0;pointer-events:none;";
+        document.body.appendChild(container);
+        let widgetId = null;
+        let settled = false;
+        const cleanup = () => {
+          if (widgetId != null && turnstile?.remove) {
+            try { turnstile.remove(widgetId); } catch {}
+          }
+          container.remove();
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error("Human verification timed out."));
+        }, 10000);
+        try {
+          widgetId = turnstile.render(container, {
+            sitekey: cleanKey,
+            size: "invisible",
+            callback(token) {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              cleanup();
+              resolve(token);
+            },
+            "error-callback"() {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              cleanup();
+              reject(new Error("Human verification failed."));
+            },
+          });
+        } catch (err) {
+          clearTimeout(timer);
+          cleanup();
+          reject(err);
+        }
+      });
+    }
+
     async function openShareModal() {
       showExport.value = false;
+      shareTab.value = "link";
+      resetDropState();
       showShareModal.value = true;
       shareState.value = {
         ...shareState.value,
@@ -2977,6 +3192,7 @@ createApp({
         warnLarge: false,
         qrEligible: false,
         strippedImagesCount: 0,
+        remoteEnabled: remoteShareEnabled.value,
       };
       try {
         const content = editorInstance?.getValue() ?? currentContent.value ?? "";
@@ -3001,7 +3217,7 @@ createApp({
           strippedImagesCount: result.strippedImagesCount,
           codec: result.codec,
           error: "",
-          remoteEnabled: isRemoteShareConfigured(SHARE_API_URL),
+          remoteEnabled: remoteShareEnabled.value,
         };
       } catch (error) {
         shareState.value = {
@@ -3009,6 +3225,132 @@ createApp({
           loading: false,
           error: error?.message || "Could not generate share link.",
         };
+      }
+    }
+
+    async function generateShortCodeDrop() {
+      if (dropState.value.loading) return;
+      clearDropCountdown();
+      dropState.value = {
+        ...dropState.value,
+        loading: true,
+        code: "",
+        formattedCode: "",
+        expiresAt: 0,
+        remainingSeconds: 0,
+        strippedImagesCount: 0,
+        error: "",
+        fallbackToLink: false,
+      };
+      try {
+        const turnstileToken = await getTurnstileToken(shareTurnstileSiteKey.value);
+        const content = editorInstance?.getValue() ?? currentContent.value ?? "";
+        const name = activeFile.value?.name || "untitled.md";
+        const result = await createShortCodeDrop(
+          { name, renderTheme: renderTheme.value, content },
+          {
+            apiUrl: shareApiUrl.value,
+            burnAfterRead: dropState.value.burnAfterRead,
+            turnstileToken,
+          },
+        );
+        if (!result.ok) {
+          dropState.value = {
+            ...dropState.value,
+            loading: false,
+            error: result.message || "Could not create short code.",
+            fallbackToLink: Boolean(result.fallbackToLink),
+          };
+          return;
+        }
+        dropState.value = {
+          ...dropState.value,
+          loading: false,
+          code: result.code,
+          formattedCode: result.formattedCode,
+          expiresAt: result.expiresAt,
+          strippedImagesCount: result.strippedImagesCount || 0,
+          error: "",
+          fallbackToLink: false,
+        };
+        startDropCountdown(result.expiresAt);
+      } catch (error) {
+        dropState.value = {
+          ...dropState.value,
+          loading: false,
+          error: error?.message || "Could not create short code.",
+          fallbackToLink: true,
+        };
+      }
+    }
+
+    async function copyDropCode() {
+      const code = dropState.value.formattedCode;
+      if (!code) return;
+      try {
+        await navigator.clipboard?.writeText(code);
+        notify("Short code copied", "success", 1600);
+      } catch {
+        notify("Select and copy the code manually", "warn", 2000);
+      }
+    }
+
+    function switchToLinkFallback() {
+      shareTab.value = "link";
+    }
+
+    function openCodeModal() {
+      openCodeState.value = { raw: "", loading: false, error: "" };
+      showOpenCodeModal.value = true;
+      nextTick(() => openCodeInputRef.value?.focus());
+    }
+
+    async function onOpenCodeInput(event) {
+      const cleaned = sanitizeDropCodeInput(event?.target?.value ?? "");
+      const formatted = formatDropCode(cleaned);
+      openCodeState.value.raw = formatted;
+      openCodeState.value.error = "";
+      if (event?.target && event.target.value !== formatted) {
+        event.target.value = formatted;
+      }
+      if (cleaned.length === DROP_CODE_LENGTH && !openCodeState.value.loading) {
+        await submitOpenCode(cleaned);
+      }
+    }
+
+    async function submitOpenCode(codeOverride) {
+      const cleaned = sanitizeDropCodeInput(codeOverride ?? openCodeState.value.raw);
+      if (!isValidDropCode(cleaned)) {
+        openCodeState.value.error = "Enter a valid 6-character code.";
+        return;
+      }
+      openCodeState.value.loading = true;
+      openCodeState.value.error = "";
+      const result = await fetchShortCodeDrop(cleaned, {
+        apiUrl: shareApiUrl.value,
+        validThemes: RENDER_THEMES.map((t) => t.id),
+      });
+      openCodeState.value.loading = false;
+      if (!result.ok) {
+        openCodeState.value.error = result.message || "Could not open this short code.";
+        nextTick(() => openCodeInputRef.value?.focus());
+        return;
+      }
+      showOpenCodeModal.value = false;
+      sharedDoc.value = {
+        active: true,
+        loading: false,
+        error: "",
+        errorCode: "",
+        name: result.doc.name,
+        renderTheme: result.doc.renderTheme,
+        content: result.doc.content,
+        burned: Boolean(result.burned),
+        viaDrop: true,
+      };
+      scheduleRender();
+      if (result.burned) {
+        notify("Opened & burned after reading", "info", 2200);
       }
     }
 
@@ -3147,10 +3489,16 @@ createApp({
       clearTimeout(renderTimer);
       renderTimer = setTimeout(() => {
         nextTick(() => {
-          const pages = [
-            document.getElementById("preview-page"),
-            document.querySelector(".focus-inner"),
-          ].filter(Boolean);
+          const currentGen = ++renderGeneration;
+          const pages = [];
+          if (viewMode.value !== "editor") {
+            const mainPage = document.getElementById("preview-page");
+            if (mainPage) pages.push(mainPage);
+          }
+          if (focusMode.value) {
+            const focusPage = document.querySelector(".focus-inner");
+            if (focusPage) pages.push(focusPage);
+          }
           const tasks = pages.map((page) =>
             postProcessPreviewContainer(
               page,
@@ -3186,10 +3534,13 @@ createApp({
             }
           }
           Promise.all(tasks).then(() => {
-            if (syncScrollEnabled.value) syncPreviewFromEditor();
+            if (currentGen !== renderGeneration) return;
+            if (syncScrollEnabled.value && viewMode.value !== "editor") {
+              syncPreviewFromEditor();
+            }
           });
         });
-      }, 250);
+      }, 120);
     }
 
     // ── editor keydown ───────────────────────────────────────────────────────
@@ -3275,6 +3626,7 @@ createApp({
           showMermaid.value =
           showExport.value =
           showShareModal.value =
+          showOpenCodeModal.value =
           showMermaidViewer.value =
           showImgManager.value =
           showTemplates.value =
@@ -3793,13 +4145,16 @@ createApp({
       const idx = Math.min(position.index, blocks.length - 1);
       const target = blocks[idx];
       if (!target) return;
+      const targetOffsetTop = target.offsetTop;
       const targetHeight = Math.max(1, target.offsetHeight || target.getBoundingClientRect().height || 1);
-      scrollSyncing = true;
-      preview.scrollTop = Math.max(
+      const viewportHeight = preview.clientHeight;
+      const nextScrollTop = Math.max(
         0,
-        target.offsetTop + targetHeight * position.ratio - preview.clientHeight * 0.18,
+        targetOffsetTop + targetHeight * position.ratio - viewportHeight * 0.18,
       );
-      showSyncIndicator(position.top, target.offsetTop - preview.scrollTop + targetHeight * position.ratio);
+      scrollSyncing = true;
+      preview.scrollTop = nextScrollTop;
+      showSyncIndicator(position.top, targetOffsetTop - nextScrollTop + targetHeight * position.ratio);
       requestAnimationFrame(() => {
         scrollSyncing = false;
       });
@@ -3826,11 +4181,19 @@ createApp({
     }
 
     function onEditorScroll() {
-      syncPreviewFromEditor();
+      if (editorScrollRaf != null) return;
+      editorScrollRaf = requestAnimationFrame(() => {
+        editorScrollRaf = null;
+        syncPreviewFromEditor();
+      });
     }
 
     function onPreviewScroll() {
-      syncEditorFromPreview();
+      if (previewScrollRaf != null) return;
+      previewScrollRaf = requestAnimationFrame(() => {
+        previewScrollRaf = null;
+        syncEditorFromPreview();
+      });
     }
 
     function jumpToCorrespondingBlock(source) {
@@ -4762,6 +5125,7 @@ ${pageStyle}
     }
 
     function buildExportHtml() {
+      flushPreviewContent();
       const body = embedExportImages(renderedHtml.value);
       const title = escHtml(exportTitle.value || activeFile.value?.name || "Document");
       const themeClass = `theme-${String(renderTheme.value).replace(/[^\w-]/g, "")}`;
@@ -4801,6 +5165,7 @@ ${getQcmExportScript()}
     }
 
     function exportDocx() {
+      flushPreviewContent();
       // Simple Word-compatible HTML export
       const html = `<html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word'><head><meta charset='utf-8'><style>${buildExportStyle()}</style></head><body>${buildMetadataScript(getExportMetadata())}<main class="md-export">${embedExportImages(renderedHtml.value)}</main></body></html>`;
       const blob = new Blob([html], { type: "application/msword" });
@@ -5005,17 +5370,19 @@ ${body}
     }
 
     function copyHtml() {
+      flushPreviewContent();
       navigator.clipboard
         ?.writeText(renderedHtml.value)
         .then(() => notify("HTML copied", "success"));
     }
 
     function downloadBlob(blob, name) {
+      const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
+      a.href = url;
       a.download = name;
       a.click();
-      URL.revokeObjectURL(a.href);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
     // ── Context menus ─────────────────────────────────────────────────────────
@@ -5164,9 +5531,19 @@ ${body}
 
     // ── watches ──────────────────────────────────────────────────────────────
 
+    watch(currentContent, (val) => {
+      clearTimeout(debouncedPreviewTimer);
+      debouncedPreviewTimer = setTimeout(() => {
+        debouncedPreviewTimer = null;
+        debouncedPreviewContent.value = val || "";
+      }, PREVIEW_DEBOUNCE_MS);
+    });
     watch(renderedHtml, () => scheduleRender());
     watch(focusMode, (visible) => {
       if (visible) scheduleRender();
+    });
+    watch(showShareModal, (visible) => {
+      if (!visible) clearDropCountdown();
     });
     watch(
       () => [
@@ -5201,6 +5578,7 @@ ${body}
       images,
       (library) => {
         rebuildImagePathMap();
+        if (hydratingImages) return;
         clearTimeout(settingDebounceTimers.get("imageStore"));
         settingDebounceTimers.set(
           "imageStore",
@@ -5326,6 +5704,14 @@ ${body}
         autosaveDelay.value = settings.autosaveDelay;
         setAutosaveDelay(settings.autosaveDelay);
       }
+      shareApiUrl.value =
+        String(settings.shareApiUrl || "").trim() ||
+        window.__MD_STUDIO_SHARE_CONFIG__?.apiUrl ||
+        SHARE_API_URL;
+      shareTurnstileSiteKey.value =
+        String(settings.shareTurnstileSiteKey || "").trim() ||
+        window.__MD_STUDIO_SHARE_CONFIG__?.turnstileSiteKey ||
+        SHARE_TURNSTILE_SITE_KEY;
       if (settings.snapshotFreq) snapshotFreq.value = settings.snapshotFreq;
       if (settings.renderTheme) renderTheme.value = settings.renderTheme;
       if (settings.sidebarOpen !== undefined)
@@ -5353,13 +5739,19 @@ ${body}
         userTemplates.value = settings.userTemplates;
       const storedImages = await getAllImages();
       if (storedImages.length) {
+        hydratingImages = true;
         images.value = storedImages;
         rebuildImagePathMap();
+        await nextTick();
+        hydratingImages = false;
       } else if (Array.isArray(settings.imageLibrary)) {
+        hydratingImages = true;
         images.value = settings.imageLibrary;
         await replaceAllImages(settings.imageLibrary);
         await deleteSetting("imageLibrary");
         rebuildImagePathMap();
+        await nextTick();
+        hydratingImages = false;
       }
       checkStorageQuota("Workspace");
 
@@ -5414,7 +5806,10 @@ ${body}
       // Persist sidebar/theme changes
       watch(sidebarOpen, (v) => setSetting("sidebarOpen", v));
       watch(topbarOpen, (v) => setSetting("topbarOpen", v));
-      watch(viewMode, (v) => setSetting("viewMode", v));
+      watch(viewMode, (v) => {
+        setSetting("viewMode", v);
+        if (v !== "editor") scheduleRender();
+      });
       watch(editorWidth, (v) => setSettingDebounced("editorWidth", v));
       watch(activePanel, (v) => setSetting("activePanel", v));
       watch(showStylePanel, (v) => setSetting("showStylePanel", v));
@@ -5434,10 +5829,14 @@ ${body}
       editorScrollEl?.removeEventListener("scroll", onEditorScroll);
       previewScrollEl?.removeEventListener("scroll", onPreviewScroll);
       clearInterval(snapshotTimer);
+      clearDropCountdown();
       clearTimeout(syncIndicatorTimer);
+      clearTimeout(debouncedPreviewTimer);
       clearTimeout(renderTimer);
       clearTimeout(mermaidPreviewTimer);
       clearTimeout(posterRenderTimer);
+      if (editorScrollRaf != null) cancelAnimationFrame(editorScrollRaf);
+      if (previewScrollRaf != null) cancelAnimationFrame(previewScrollRaf);
       settingDebounceTimers.forEach((timer) => clearTimeout(timer));
       settingDebounceTimers.clear();
       editorInstance?.destroy();
@@ -5492,6 +5891,17 @@ ${body}
       showHistory,
       showShareModal,
       shareUrlInputRef,
+      shareApiUrl,
+      shareTurnstileSiteKey,
+      settingsShareApiUrl,
+      settingsShareTurnstileSiteKey,
+      remoteShareEnabled,
+      shareTab,
+      dropState,
+      dropCountdownLabel,
+      showOpenCodeModal,
+      openCodeInputRef,
+      openCodeState,
       shareState,
       sharedDoc,
       sharedPreviewSegments,
@@ -5778,6 +6188,13 @@ ${body}
       openExport,
       openShareModal,
       copyShareLink,
+      generateShortCodeDrop,
+      copyDropCode,
+      resetDropState,
+      switchToLinkFallback,
+      openCodeModal,
+      onOpenCodeInput,
+      submitOpenCode,
       importSharedDoc,
       copySharedMarkdown,
       downloadSharedMarkdown,

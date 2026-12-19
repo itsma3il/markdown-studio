@@ -1,0 +1,30 @@
+name = "markdown-studio-share-drop"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+routes = [
+  { pattern = "drop.mousdik.me", custom_domain = true }
+]
+
+[[kv_namespaces]]
+binding = "DROPS_KV"
+id = "62ab3b8a1a9d46068890fe1a25e193ab"
+preview_id = "2c0becab97f3491288738ca12771fcd5"
+
+[vars]
+ALLOWED_ORIGINS = "https://md.mousdik.me,https://itsma3il.github.io"
+ALLOW_LOCALHOST = "false"
+TURNSTILE_BYPASS = "false"
+
+[env.dev]
+name = "markdown-studio-share-drop-dev"
+
+[env.dev.vars]
+ALLOWED_ORIGINS = "https://md.mousdik.me,https://itsma3il.github.io"
+ALLOW_LOCALHOST = "true"
+TURNSTILE_BYPASS = "true"
+
+[[env.dev.kv_namespaces]]
+binding = "DROPS_KV"
+id = "62ab3b8a1a9d46068890fe1a25e193ab"
+preview_id = "2c0becab97f3491288738ca12771fcd5"

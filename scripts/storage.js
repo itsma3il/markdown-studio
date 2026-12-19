@@ -93,6 +93,20 @@ function toPlainData(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+function toPlainImage(image) {
+  if (!image || typeof image !== 'object') return image;
+  return {
+    id: image.id,
+    name: image.name,
+    path: image.path,
+    mime: image.mime,
+    dataUrl: image.dataUrl ?? image.data ?? '',
+    data: image.data ?? image.dataUrl ?? '',
+    width: image.width,
+    height: image.height,
+  };
+}
+
 // ─── FILES ─────────────────────────────────────────────────────────────────
 
 export async function getAllFiles() {
@@ -257,7 +271,7 @@ export async function getAllImages() {
 
 export async function saveImage(image) {
   await openDB();
-  return promisify(tx('images', 'readwrite').put(toPlainData(image)));
+  return promisify(tx('images', 'readwrite').put(toPlainImage(image)));
 }
 
 export async function deleteImage(id) {
@@ -272,7 +286,7 @@ export async function replaceAllImages(images = []) {
     const store = transaction.objectStore('images');
     store.clear();
     for (const image of images) {
-      store.put(toPlainData(image));
+      store.put(toPlainImage(image));
     }
     transaction.oncomplete = () => resolve();
     transaction.onerror = () => reject(transaction.error);
