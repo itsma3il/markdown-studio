@@ -28,3 +28,8 @@ TURNSTILE_BYPASS = "true"
 binding = "DROPS_KV"
 id = "62ab3b8a1a9d46068890fe1a25e193ab"
 preview_id = "2c0becab97f3491288738ca12771fcd5"
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
