@@ -100,7 +100,6 @@ function createCM6Editor({ parent, initialValue, onChange, onKeydown, onPaste, d
       ...(searchKeymap || []),
     ]),
     highlightSelectionMatches ? highlightSelectionMatches() : [],
-    EditorView.lineWrapping,   // wrapping is always on by default; compartment below controls it
     wrapCompartment.of(wordWrap ? EditorView.lineWrapping : []),
     themeCompartment.of(darkMode && oneDark ? oneDark : []),
     fontCompartment.of(baseTheme(fontSize, lineHeight)),

@@ -73,12 +73,27 @@ export function createMermaidRenderer() {
   const pending = new Map();
   let initializedTheme = null;
 
-  function initialize(theme) {
+  function sanitizeMermaidSvg(svg) {
+  const raw = String(svg || "");
+  if (typeof window !== "undefined" && window.DOMPurify) {
+    return window.DOMPurify.sanitize(raw, {
+      USE_PROFILES: { html: true, svg: true, svgFilters: true },
+      ADD_TAGS: ["foreignObject"],
+      ADD_ATTR: ["xmlns", "viewBox"],
+    });
+  }
+  return raw
+    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+}
+
+function initialize(theme) {
     if (!window.mermaid || initializedTheme === theme) return;
     if (typeof mermaid.initialize === "function") {
       mermaid.initialize({
         startOnLoad: false,
         theme,
+        securityLevel: "strict",
         suppressErrorRendering: true,
       });
     }
@@ -100,7 +115,7 @@ export function createMermaidRenderer() {
         const { svg } = await mermaid.render(id, code);
         document.getElementById(`d${id}`)?.remove();
         removeDetachedMermaidContainers();
-        return { type: "svg", svg };
+        return { type: "svg", svg: sanitizeMermaidSvg(svg) };
       } catch (error) {
         removeDetachedMermaidContainers();
         return createErrorEntry(error);

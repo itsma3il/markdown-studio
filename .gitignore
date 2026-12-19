@@ -9,6 +9,8 @@ yarn.lock
 .env
 .env.local
 .env.*.local
+.dev.vars
+.dev.vars.*
 
 # Build outputs
 dist/
@@ -41,3 +43,5 @@ logs/
 .vite/
 old-prototype/
 tsconfig.tsbuildinfo
+
+*.vars
