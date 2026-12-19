@@ -12,6 +12,16 @@
 import { createEditor } from "./editor.js";
 import { createMermaidRenderer } from "./preview/mermaid-renderer.js";
 import {
+  SHARE_API_URL,
+  SHARE_QR_MAX_URL_LENGTH,
+  SHARE_WARN_URL_LENGTH,
+  SHARE_MAX_URL_LENGTH,
+  isRemoteShareConfigured,
+  buildShareUrl,
+  decodeShareHash,
+  buildQrSvgDataUrl,
+} from "./share.js";
+import {
   openDB,
   getAllFiles,
   getFile,
@@ -1032,6 +1042,7 @@ async function postProcessPreviewContainer(
   onOpenBlockStyle,
   onOpenMermaidViewer,
   onEditTable,
+  options = {},
 ) {
   if (!container) return;
   await renderMermaid(container);
@@ -1047,6 +1058,7 @@ async function postProcessPreviewContainer(
     onOpenBlockStyle,
     onOpenMermaidViewer,
     onEditTable,
+    options,
   );
 }
 
@@ -1060,7 +1072,9 @@ function enhancePreviewBlocks(
   onOpenBlockStyle,
   onOpenMermaidViewer,
   onEditTable,
+  options = {},
 ) {
+  const readOnly = Boolean(options?.readOnly);
   const targets = [];
   const blockKeyByElement = new Map();
   const tableIndexByElement = new Map();
@@ -1166,21 +1180,24 @@ function enhancePreviewBlocks(
 
     const toolbar = document.createElement("div");
     toolbar.className = "preview-block-toolbar";
-    toolbar.append(copy, align);
-    const style = document.createElement("button");
-    style.type = "button";
-    style.className = "preview-block-style";
-    style.title = "Customize block";
-    style.innerHTML = '<i class="ti ti-brush"></i>';
-    style.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      onOpenBlockStyle?.(
-        wrap.dataset.resizeKey || key,
-        wrap.dataset.resizeKind || kind,
-      );
-    });
-    toolbar.append(style);
+    toolbar.append(copy);
+    if (!readOnly) {
+      toolbar.append(align);
+      const style = document.createElement("button");
+      style.type = "button";
+      style.className = "preview-block-style";
+      style.title = "Customize block";
+      style.innerHTML = '<i class="ti ti-brush"></i>';
+      style.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onOpenBlockStyle?.(
+          wrap.dataset.resizeKey || key,
+          wrap.dataset.resizeKind || kind,
+        );
+      });
+      toolbar.append(style);
+    }
     if (kind === "mermaid") {
       const zoom = document.createElement("button");
       zoom.type = "button";
@@ -1197,7 +1214,7 @@ function enhancePreviewBlocks(
       });
       toolbar.append(zoom);
     }
-    if (kind === "table") {
+    if (!readOnly && kind === "table") {
       const edit = document.createElement("button");
       edit.type = "button";
       edit.className = "preview-block-edit";
@@ -1211,19 +1228,20 @@ function enhancePreviewBlocks(
       toolbar.append(edit);
     }
 
-    handle.addEventListener("pointerdown", (event) =>
-      onResize(
-        event,
-        wrap,
-        wrap.dataset.resizeKey || key,
-        wrap.dataset.resizeKind || kind,
-      ),
-    );
-
     el.parentNode?.insertBefore(wrap, el);
     wrap.appendChild(el);
     wrap.appendChild(toolbar);
-    wrap.appendChild(handle);
+    if (!readOnly) {
+      handle.addEventListener("pointerdown", (event) =>
+        onResize?.(
+          event,
+          wrap,
+          wrap.dataset.resizeKey || key,
+          wrap.dataset.resizeKind || kind,
+        ),
+      );
+      wrap.appendChild(handle);
+    }
   });
 }
 
@@ -1280,6 +1298,33 @@ createApp({
     const showFR = ref(false);
     const showSettings = ref(false);
     const showHistory = ref(false);
+    const showShareModal = ref(false);
+    const shareUrlInputRef = ref(null);
+    const shareState = ref({
+      loading: false,
+      url: "",
+      urlLength: 0,
+      maxUrlLength: SHARE_MAX_URL_LENGTH,
+      warnUrlLength: SHARE_WARN_URL_LENGTH,
+      qrMaxUrlLength: SHARE_QR_MAX_URL_LENGTH,
+      warnLarge: false,
+      tooLarge: false,
+      qrEligible: false,
+      qrDataUrl: "",
+      strippedImagesCount: 0,
+      codec: "v1",
+      error: "",
+      remoteEnabled: isRemoteShareConfigured(SHARE_API_URL),
+    });
+    const sharedDoc = ref({
+      active: false,
+      loading: false,
+      error: "",
+      errorCode: "",
+      name: "shared-note.md",
+      renderTheme: "default",
+      content: "",
+    });
     const showPosterBuilder = ref(false);
     const posterPreviewRef = ref(null);
     const posterTitle = ref("");
@@ -1852,10 +1897,10 @@ createApp({
       });
     }
 
-    function renderMarkdownToHtml(markdown) {
+    function renderMarkdownToHtml(markdown, varOverrides = null) {
       try {
         if (!window.marked) return "<p>Loading...</p>";
-        let src = renderTemplateVariables(markdown || "");
+        let src = renderTemplateVariables(markdown || "", varOverrides || {});
         const mathBlocks = [];
         const qcm = extractQcmBlocks(src);
         src = qcm.source;
@@ -1905,7 +1950,7 @@ createApp({
       }
     }
 
-    function splitPreviewSource(src) {
+    function splitPreviewSource(src, varOverrides = null) {
       const segments = [];
       const mermaidFence = /```mermaid[^\n]*\n[\s\S]*?```/gi;
       let cursor = 0;
@@ -1919,7 +1964,7 @@ createApp({
           segments.push({
             type: "markdown",
             key: `md:${textIndex++}`,
-            html: renderMarkdownToHtml(text),
+            html: renderMarkdownToHtml(text, varOverrides),
           });
         }
 
@@ -1927,7 +1972,7 @@ createApp({
         segments.push({
           type: "mermaid",
           key: `mermaid:${mermaidIndex++}:${stableHash(source)}`,
-          html: renderMarkdownToHtml(source),
+          html: renderMarkdownToHtml(source, varOverrides),
         });
         cursor = match.index + source.length;
       }
@@ -1937,7 +1982,7 @@ createApp({
         segments.push({
           type: "markdown",
           key: `md:${textIndex++}`,
-          html: renderMarkdownToHtml(text),
+          html: renderMarkdownToHtml(text, varOverrides),
         });
       }
 
@@ -1946,6 +1991,33 @@ createApp({
 
     const previewSegments = computed(() =>
       splitPreviewSource(currentContent.value || ""),
+    );
+
+    const sharedPreviewSegments = computed(() =>
+      sharedDoc.value.active && !sharedDoc.value.error
+        ? splitPreviewSource(sharedDoc.value.content || "", {
+            filename: sharedDoc.value.name,
+            author: "",
+            theme: sharedDoc.value.renderTheme,
+          })
+        : [],
+    );
+
+    const sharedThemeName = computed(
+      () =>
+        RENDER_THEMES.find((t) => t.id === sharedDoc.value.renderTheme)?.name ||
+        "Clean Article",
+    );
+
+    const shareSizePercent = computed(() =>
+      Math.min(
+        100,
+        Math.round(
+          (shareState.value.urlLength /
+            (shareState.value.maxUrlLength || SHARE_MAX_URL_LENGTH)) *
+            100,
+        ),
+      ),
     );
 
     const renderedHtml = computed(() =>
@@ -2884,6 +2956,190 @@ createApp({
       notify("Settings saved", "success");
     }
 
+    // ── share by link ─────────────────────────────────────────────────────────
+
+    function formatByteSize(bytes) {
+      const value = Number(bytes) || 0;
+      if (value < 1024) return `${value} B`;
+      return `${(value / 1024).toFixed(1)} KB`;
+    }
+
+    async function openShareModal() {
+      showExport.value = false;
+      showShareModal.value = true;
+      shareState.value = {
+        ...shareState.value,
+        loading: true,
+        error: "",
+        url: "",
+        qrDataUrl: "",
+        tooLarge: false,
+        warnLarge: false,
+        qrEligible: false,
+        strippedImagesCount: 0,
+      };
+      try {
+        const content = editorInstance?.getValue() ?? currentContent.value ?? "";
+        const name = activeFile.value?.name || "untitled.md";
+        const baseUrl = `${window.location.origin}${window.location.pathname}${window.location.search}`;
+        const result = await buildShareUrl(
+          { name, renderTheme: renderTheme.value, content },
+          baseUrl,
+        );
+        const qrDataUrl = result.qrEligible ? buildQrSvgDataUrl(result.url) : "";
+        shareState.value = {
+          loading: false,
+          url: result.ok ? result.url : "",
+          urlLength: result.urlLength,
+          maxUrlLength: result.maxUrlLength,
+          warnUrlLength: result.warnUrlLength,
+          qrMaxUrlLength: result.qrMaxUrlLength,
+          warnLarge: result.warnLarge,
+          tooLarge: !result.ok,
+          qrEligible: result.qrEligible,
+          qrDataUrl,
+          strippedImagesCount: result.strippedImagesCount,
+          codec: result.codec,
+          error: "",
+          remoteEnabled: isRemoteShareConfigured(SHARE_API_URL),
+        };
+      } catch (error) {
+        shareState.value = {
+          ...shareState.value,
+          loading: false,
+          error: error?.message || "Could not generate share link.",
+        };
+      }
+    }
+
+    async function copyShareLink() {
+      const url = shareState.value.url;
+      if (!url || shareState.value.tooLarge) return;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(url);
+        } else if (shareUrlInputRef.value) {
+          shareUrlInputRef.value.focus();
+          shareUrlInputRef.value.select();
+          document.execCommand("copy");
+        } else {
+          throw new Error("Clipboard unavailable");
+        }
+        notify("Share link copied", "success", 1800);
+      } catch {
+        shareUrlInputRef.value?.focus();
+        shareUrlInputRef.value?.select();
+        notify("Select and copy the link manually", "warn", 2400);
+      }
+    }
+
+    function clearShareHash() {
+      if (window.location.hash.startsWith("#share=")) {
+        window.history.replaceState(
+          null,
+          "",
+          window.location.pathname + window.location.search,
+        );
+      }
+    }
+
+    async function loadSharedFromHash() {
+      const result = await decodeShareHash(window.location.hash, {
+        validThemes: RENDER_THEMES.map((t) => t.id),
+      });
+      if (!result) return;
+      if (!result.ok) {
+        sharedDoc.value = {
+          active: true,
+          loading: false,
+          error: result.message || "This share link could not be opened.",
+          errorCode: result.code || "INVALID_PAYLOAD",
+          name: "Shared link",
+          renderTheme: "default",
+          content: "",
+        };
+        return;
+      }
+      sharedDoc.value = {
+        active: true,
+        loading: false,
+        error: "",
+        errorCode: "",
+        name: result.doc.name,
+        renderTheme: result.doc.renderTheme,
+        content: result.doc.content,
+      };
+      scheduleRender();
+    }
+
+    function getUniqueImportFileName(baseName) {
+      const cleaned = String(baseName || "shared-note.md").trim() || "shared-note.md";
+      const hasExt = /\.[a-z0-9]+$/i.test(cleaned);
+      const fullName = hasExt ? cleaned : `${cleaned}.md`;
+      const existing = new Set(
+        files.value.map((file) => String(file.name || "").toLowerCase()),
+      );
+      if (!existing.has(fullName.toLowerCase())) return fullName;
+      const extIndex = fullName.lastIndexOf(".");
+      const stem = extIndex > 0 ? fullName.slice(0, extIndex) : fullName;
+      const ext = extIndex > 0 ? fullName.slice(extIndex) : ".md";
+      let counter = 2;
+      while (existing.has(`${stem} (${counter})${ext}`.toLowerCase())) {
+        counter++;
+      }
+      return `${stem} (${counter})${ext}`;
+    }
+
+    async function importSharedDoc() {
+      if (!sharedDoc.value.active || sharedDoc.value.error) return;
+      const now = Date.now();
+      const imported = normalizeFileForStorage({
+        id: genId(),
+        name: getUniqueImportFileName(sharedDoc.value.name),
+        content: sharedDoc.value.content,
+        style: {
+          ...createDefaultFileStyle(),
+          renderTheme: sharedDoc.value.renderTheme || "default",
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+      await persistFile(imported);
+      files.value.unshift(imported);
+      persistFileOrder();
+      clearShareHash();
+      sharedDoc.value.active = false;
+      await switchFile(imported.id);
+      notify("Imported to your workspace", "success", 1800);
+    }
+
+    async function copySharedMarkdown() {
+      if (!sharedDoc.value.active || sharedDoc.value.error) return;
+      try {
+        await navigator.clipboard?.writeText(sharedDoc.value.content || "");
+        notify("Markdown copied", "success", 1400);
+      } catch {
+        notify("Could not access clipboard", "warn", 1800);
+      }
+    }
+
+    function downloadSharedMarkdown() {
+      if (!sharedDoc.value.active || sharedDoc.value.error) return;
+      const rawName = String(sharedDoc.value.name || "shared-note.md").trim() || "shared-note.md";
+      const fileName = rawName.toLowerCase().endsWith(".md") ? rawName : `${rawName}.md`;
+      const blob = new Blob([sharedDoc.value.content || ""], { type: "text/markdown" });
+      downloadBlob(blob, fileName);
+    }
+
+    function dismissSharedDoc() {
+      clearShareHash();
+      sharedDoc.value.active = false;
+    }
+
+    function onHashChange() {
+      loadSharedFromHash();
+    }
+
     // ── preview rendering ─────────────────────────────────────────────────────
 
     let renderTimer = null;
@@ -2895,22 +3151,41 @@ createApp({
             document.getElementById("preview-page"),
             document.querySelector(".focus-inner"),
           ].filter(Boolean);
-          Promise.all(
-            pages.map((page) =>
-              postProcessPreviewContainer(
-                page,
-                previewBlockSizes.value,
-                previewBlockAlignments.value,
-                previewBlockStyles.value,
-                imagePathMap.value,
-                beginPreviewResize,
-                touchActiveFileStyle,
-                openBlockStyleEditor,
-                openMermaidViewer,
-                openTableEditor,
-              ),
+          const tasks = pages.map((page) =>
+            postProcessPreviewContainer(
+              page,
+              previewBlockSizes.value,
+              previewBlockAlignments.value,
+              previewBlockStyles.value,
+              imagePathMap.value,
+              beginPreviewResize,
+              touchActiveFileStyle,
+              openBlockStyleEditor,
+              openMermaidViewer,
+              openTableEditor,
             ),
-          ).then(() => {
+          );
+          if (sharedDoc.value.active && !sharedDoc.value.error) {
+            const sharedPage = document.querySelector(".shared-inner");
+            if (sharedPage) {
+              tasks.push(
+                postProcessPreviewContainer(
+                  sharedPage,
+                  {},
+                  {},
+                  {},
+                  {},
+                  null,
+                  null,
+                  null,
+                  openMermaidViewer,
+                  null,
+                  { readOnly: true },
+                ),
+              );
+            }
+          }
+          Promise.all(tasks).then(() => {
             if (syncScrollEnabled.value) syncPreviewFromEditor();
           });
         });
@@ -2999,6 +3274,8 @@ createApp({
         showLatex.value =
           showMermaid.value =
           showExport.value =
+          showShareModal.value =
+          showMermaidViewer.value =
           showImgManager.value =
           showTemplates.value =
           showShortcuts.value =
@@ -4891,6 +5168,16 @@ ${body}
     watch(focusMode, (visible) => {
       if (visible) scheduleRender();
     });
+    watch(
+      () => [
+        sharedDoc.value.active,
+        sharedDoc.value.content,
+        sharedDoc.value.renderTheme,
+      ],
+      () => {
+        if (sharedDoc.value.active) scheduleRender();
+      },
+    );
 
     watch(darkMode, (v) => {
       applyThemeMode(v);
@@ -5079,7 +5366,8 @@ ${body}
       // Load files from IndexedDB
       await loadAllFiles();
       if (activePanel.value === "organizer") parseBlocks();
-      if (settings.hasSeenGuide !== true) {
+      await loadSharedFromHash();
+      if (settings.hasSeenGuide !== true && !sharedDoc.value.active) {
         showTutorial.value = true;
         await setSetting("hasSeenGuide", true);
       }
@@ -5116,6 +5404,7 @@ ${body}
       // Global keyboard listener
       window.addEventListener("keydown", onWindowKeydown);
       window.addEventListener("click", closeAllCtx);
+      window.addEventListener("hashchange", onHashChange);
 
       // Snapshot timer
       snapshotTimer = setInterval(() => {
@@ -5137,6 +5426,7 @@ ${body}
     onUnmounted(() => {
       window.removeEventListener("keydown", onWindowKeydown);
       window.removeEventListener("click", closeAllCtx);
+      window.removeEventListener("hashchange", onHashChange);
       if (systemThemeMedia && systemThemeListener)
         systemThemeMedia.removeEventListener?.("change", systemThemeListener);
       if (systemThemeMedia && systemThemeListener && !systemThemeMedia.removeEventListener)
@@ -5200,6 +5490,13 @@ ${body}
       showFR,
       showSettings,
       showHistory,
+      showShareModal,
+      shareUrlInputRef,
+      shareState,
+      sharedDoc,
+      sharedPreviewSegments,
+      sharedThemeName,
+      shareSizePercent,
       showPosterBuilder,
       posterPreviewRef,
       posterTitle,
@@ -5479,6 +5776,13 @@ ${body}
       loadUserTemplate,
       deleteUserTpl,
       openExport,
+      openShareModal,
+      copyShareLink,
+      importSharedDoc,
+      copySharedMarkdown,
+      downloadSharedMarkdown,
+      dismissSharedDoc,
+      formatByteSize,
       openPosterBuilder,
       closePosterBuilder,
       printPoster,

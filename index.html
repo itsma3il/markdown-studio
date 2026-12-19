@@ -8,6 +8,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
     <link
       rel="apple-touch-icon"
       sizes="180x180"
@@ -42,6 +43,7 @@
     />
     <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
     <script
       src="scripts/vendor/codemirror-bundle.js"
       onerror="console.warn('[editor] CM bundle not found, using textarea fallback')"
@@ -175,6 +177,9 @@
         </div>
         
         <div class="tb-right">
+           <button class="tb-btn" @click="openShareModal" title="Share by link">
+              <i class="ti ti-share"></i>Share
+            </button>
            <button class="tb-btn" @click="openExport" title="Export">
               <i class="ti ti-download"></i>Export
             </button>
@@ -1340,6 +1345,11 @@
             </button>
           </div>
           <div class="export-grid">
+            <div class="export-card" @click="openShareModal">
+              <i class="ti ti-link"></i>
+              <div class="export-card-name">Share by Link</div>
+              <div class="export-card-desc">URL + QR code</div>
+            </div>
             <div class="export-card" @click="showPdfSettings=!showPdfSettings">
               <i class="ti ti-file-type-pdf"></i>
               <div class="export-card-name">PDF</div>
@@ -2856,6 +2866,140 @@
         </div>
       </div>
 
+      <!-- ══════ SHARE BY LINK MODAL ══════ -->
+      <div
+        class="modal-overlay"
+        v-if="showShareModal"
+        @click.self="showShareModal=false"
+      >
+        <div class="modal-box share-modal">
+          <div class="modal-header">
+            <div class="modal-title">
+              <i class="ti ti-share"></i>Share by Link
+            </div>
+            <button class="modal-close" @click="showShareModal=false">
+              <i class="ti ti-x"></i>
+            </button>
+          </div>
+          <p class="share-desc">
+            Your note (name, theme, and Markdown) is compressed directly inside
+            the link fragment &mdash; no server, no login, works offline.
+          </p>
+
+          <div v-if="shareState.loading" class="share-notice share-notice-info">
+            <i class="ti ti-loader-2"></i>
+            <span>Compressing document&hellip;</span>
+          </div>
+
+          <template v-else>
+            <div class="share-size-row">
+              <span class="share-size-label">Link size</span>
+              <span
+                class="share-size-val"
+                :class="{'is-warn':shareState.warnLarge,'is-over':shareState.tooLarge}"
+              >
+                {{formatByteSize(shareState.urlLength)}} / {{formatByteSize(shareState.maxUrlLength)}}
+              </span>
+            </div>
+            <div class="share-size-bar">
+              <div
+                class="share-size-fill"
+                :class="{'is-warn':shareState.warnLarge,'is-over':shareState.tooLarge}"
+                :style="{width:shareSizePercent+'%'}"
+              ></div>
+            </div>
+
+            <div
+              v-if="shareState.strippedImagesCount>0"
+              class="share-notice share-notice-warn"
+            >
+              <i class="ti ti-photo-off"></i>
+              <span>
+                {{shareState.strippedImagesCount}} local/embedded
+                {{shareState.strippedImagesCount===1?'image was':'images were'}}
+                replaced with placeholders in the shared link (external
+                <code>https://</code> images are kept). Use HTML or ZIP export
+                to include local images.
+              </span>
+            </div>
+
+            <div v-if="shareState.warnLarge" class="share-notice share-notice-warn">
+              <i class="ti ti-alert-triangle"></i>
+              <span>
+                This link is over 8 KB. Some chat apps or mobile browsers may
+                truncate very long URLs.
+              </span>
+            </div>
+
+            <div v-if="shareState.error" class="share-notice share-notice-error">
+              <i class="ti ti-alert-circle"></i>
+              <span>{{shareState.error}}</span>
+            </div>
+
+            <template v-else-if="!shareState.tooLarge">
+              <div class="share-url-row">
+                <input
+                  ref="shareUrlInputRef"
+                  type="text"
+                  class="share-url-input"
+                  readonly
+                  :value="shareState.url"
+                  @focus="$event.target.select()"
+                  aria-label="Share link URL"
+                />
+                <button class="btn btn-primary" @click="copyShareLink">
+                  <i class="ti ti-copy"></i>Copy link
+                </button>
+              </div>
+
+              <div
+                v-if="shareState.qrEligible && shareState.qrDataUrl"
+                class="share-qr-wrap"
+              >
+                <div class="share-qr-card">
+                  <img
+                    :src="shareState.qrDataUrl"
+                    alt="QR code for shared document"
+                    class="share-qr-img"
+                  />
+                </div>
+                <div class="share-qr-caption">
+                  Scan with your phone camera to open instantly
+                </div>
+              </div>
+              <div
+                v-else-if="!shareState.qrEligible"
+                class="share-qr-hint"
+              >
+                <i class="ti ti-qrcode"></i>
+                QR code preview is available for links under 2 KB.
+              </div>
+            </template>
+
+            <template v-else>
+              <div class="share-notice share-notice-error">
+                <i class="ti ti-alert-octagon"></i>
+                <span>
+                  This document exceeds the 32 KB URL limit. Send it using one
+                  of these options instead:
+                </span>
+              </div>
+              <div class="share-fallback-actions">
+                <button class="btn btn-sm btn-primary" @click="doCopy">
+                  <i class="ti ti-copy"></i>Copy Markdown
+                </button>
+                <button class="btn btn-sm" @click="exportMarkdown">
+                  <i class="ti ti-markdown"></i>Download .md
+                </button>
+                <button class="btn btn-sm" @click="exportHtml">
+                  <i class="ti ti-brand-html5"></i>Export HTML
+                </button>
+              </div>
+            </template>
+          </template>
+        </div>
+      </div>
+
       <!-- FOCUS MODE -->
       <transition name="fade">
         <div v-if="focusMode" class="focus-overlay">
@@ -2884,6 +3028,69 @@
               <div
                 v-for="segment in previewSegments"
                 :key="'focus-'+segment.key"
+                class="preview-segment"
+                :data-preview-segment="segment.type"
+                v-html="segment.html"
+              ></div>
+            </div>
+          </div>
+        </div>
+      </transition>
+
+      <!-- SHARED DOCUMENT READ-ONLY OVERLAY -->
+      <transition name="fade">
+        <div v-if="sharedDoc.active" class="shared-overlay" role="dialog" aria-label="Shared document">
+          <header class="shared-banner">
+            <div class="shared-banner-left">
+              <div class="logo-mark"><i class="ti ti-markdown"></i></div>
+              <span class="shared-doc-name">{{sharedDoc.name}}</span>
+              <span class="shared-badge">Shared &middot; Read-only</span>
+              <span v-if="!sharedDoc.error" class="shared-theme-pill">{{sharedThemeName}}</span>
+            </div>
+            <div class="shared-actions">
+              <button
+                v-if="!sharedDoc.error"
+                class="btn btn-sm btn-primary"
+                @click="importSharedDoc"
+              >
+                <i class="ti ti-file-import"></i>Import to my workspace
+              </button>
+              <button
+                v-if="!sharedDoc.error"
+                class="btn btn-sm"
+                @click="copySharedMarkdown"
+              >
+                <i class="ti ti-copy"></i>Copy Markdown
+              </button>
+              <button
+                v-if="!sharedDoc.error"
+                class="btn btn-sm"
+                @click="downloadSharedMarkdown"
+              >
+                <i class="ti ti-download"></i>Download .md
+              </button>
+              <button class="btn btn-sm" @click="dismissSharedDoc">
+                <i class="ti ti-layout-sidebar"></i>Open my workspace
+              </button>
+            </div>
+          </header>
+          <div class="shared-content">
+            <div v-if="sharedDoc.error" class="shared-error-card">
+              <i class="ti ti-link-off"></i>
+              <h2>Could not open shared link</h2>
+              <p>{{sharedDoc.error}}</p>
+              <button class="btn btn-primary" @click="dismissSharedDoc">
+                <i class="ti ti-layout-sidebar"></i>Open my workspace
+              </button>
+            </div>
+            <div
+              v-else
+              class="shared-inner md-body"
+              :class="'theme-'+sharedDoc.renderTheme"
+            >
+              <div
+                v-for="segment in sharedPreviewSegments"
+                :key="'shared-'+segment.key"
                 class="preview-segment"
                 :data-preview-segment="segment.type"
                 v-html="segment.html"

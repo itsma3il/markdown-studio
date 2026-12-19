@@ -1,9 +1,22 @@
 import { readFile } from "node:fs/promises";
 import { strict as assert } from "node:assert";
 
+import {
+  SHARE_API_URL,
+  SHARE_QR_MAX_URL_LENGTH,
+  SHARE_WARN_URL_LENGTH,
+  SHARE_MAX_URL_LENGTH,
+  SHARE_MAX_DECOMPRESSED_BYTES,
+  isRemoteShareConfigured,
+  prepareMarkdownForShare,
+  buildShareUrl,
+  decodeShareHash,
+  buildQrSvgDataUrl,
+} from "../scripts/share.js";
+
 const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 
-const [script, editor, index, manifest, cmEntry, pkg, mermaidRenderer, storage, style, constants, aiSkill] = await Promise.all([
+const [script, editor, index, manifest, cmEntry, pkg, mermaidRenderer, storage, style, constants, aiSkill, shareModule, shareArch] = await Promise.all([
   read("scripts/script.js"),
   read("scripts/editor.js"),
   read("index.html"),
@@ -15,6 +28,8 @@ const [script, editor, index, manifest, cmEntry, pkg, mermaidRenderer, storage, 
   read("assets/style.css"),
   read("scripts/constants.js"),
   read("docs/AI_MARKDOWN_STUDIO_SKILL.md"),
+  read("scripts/share.js"),
+  read("docs/SHARE_ARCHITECTURE.md"),
 ]);
 
 assert.match(script, /renderer\.code = function \(tokenOrCode/, "Marked code renderer supports token and positional APIs");
@@ -165,5 +180,147 @@ assert.match(script, /navigator\.storage\?\.estimate/, "Storage quota warning us
 assert.match(script, /persistFileOrder/, "File order persistence exists");
 assert.match(script, /getEditorSyncPosition/, "Scroll sync uses ratio-aware editor positioning");
 assert.match(script, /showSyncIndicator/, "Scroll sync visual indicator is wired");
+
+// Share by link static assertions
+assert.match(shareModule, /export const SHARE_API_URL/, "Share module exposes optional SHARE_API_URL hook");
+assert.match(shareModule, /SHARE_QR_MAX_URL_LENGTH/, "Share module defines QR threshold");
+assert.match(shareModule, /SHARE_WARN_URL_LENGTH/, "Share module defines warning threshold");
+assert.match(shareModule, /SHARE_MAX_URL_LENGTH/, "Share module defines hard URL limit");
+assert.match(shareModule, /SHARE_MAX_DECOMPRESSED_BYTES/, "Share module defines decompression-bomb limit");
+assert.match(script, /from "\.\/share\.js"/, "Main script imports share module");
+assert.match(script, /function loadSharedFromHash/, "Shared hash loader exists");
+assert.match(script, /function importSharedDoc/, "Shared document import action exists");
+assert.match(script, /function openShareModal/, "Share modal opener exists");
+assert.match(script, /hashchange/, "Main script listens for hashchange events");
+assert.match(script, /readOnly:\s*true/, "Shared preview runs in read-only mode");
+assert.match(mermaidRenderer, /securityLevel:\s*"strict"/, "Mermaid runs in strict security mode");
+assert.match(mermaidRenderer, /sanitizeMermaidSvg/, "Mermaid SVG output is sanitized before injection");
+assert.match(index, /qrcode-generator/, "QR code generator library is loaded");
+assert.match(index, /name="referrer"\s+content="no-referrer"/, "Referrer policy protects URL privacy");
+assert.match(index, /openShareModal/, "Share button/card is exposed in the UI");
+assert.match(index, /showShareModal/, "Share modal is exposed in the UI");
+assert.match(index, /sharedDoc\.active/, "Shared read-only overlay is exposed in the UI");
+assert.match(index, /importSharedDoc/, "Import to workspace button exists in shared overlay");
+assert.match(index, /copySharedMarkdown/, "Copy Markdown button exists in shared overlay");
+assert.match(index, /downloadSharedMarkdown/, "Download .md button exists in shared overlay");
+assert.match(index, /dismissSharedDoc/, "Open my workspace button exists in shared overlay");
+assert.match(style, /\.shared-overlay/, "Shared overlay is styled");
+assert.match(style, /\.share-size-bar/, "Share size meter bar is styled");
+assert.match(style, /\.share-qr-card/, "Share QR code card is styled");
+assert.match(shareArch, /Short-Code Drop/, "Task 3 architecture documents Short-Code Drop");
+assert.match(shareArch, /Crockford Base32/, "Task 3 architecture specifies Crockford Base32 codes");
+assert.match(shareArch, /Turnstile/, "Task 3 architecture specifies Cloudflare Turnstile");
+assert.match(shareArch, /Cloudflare Workers \+ KV/, "Task 3 architecture specifies Cloudflare Workers + KV");
+
+// Share by link behavioral unit tests
+assert.equal(SHARE_API_URL, "", "SHARE_API_URL defaults to empty string for zero-backend mode");
+assert.equal(isRemoteShareConfigured(), false, "Remote share is disabled by default");
+assert.equal(isRemoteShareConfigured("https://share.example.workers.dev"), true, "Remote share activates when URL is configured");
+assert.equal(SHARE_WARN_URL_LENGTH, 8000, "Warning threshold is 8 KB");
+assert.equal(SHARE_MAX_URL_LENGTH, 32000, "Hard URL limit is 32 KB");
+assert.equal(SHARE_QR_MAX_URL_LENGTH, 2048, "QR threshold is ~2 KB");
+assert.equal(SHARE_MAX_DECOMPRESSED_BYTES, 512 * 1024, "Decompression safety cap is 512 KB");
+
+const baseTestUrl = "https://itsma3il.github.io/markdown-studio/";
+const richMarkdown = [
+  "# Notes 🚀 مرحبا 你好",
+  "",
+  "Inline math $E = mc^2$ and block:",
+  "",
+  "$$\\int_0^1 x^2 dx = \\frac{1}{3}$$",
+  "",
+  "```mermaid",
+  "graph LR",
+  "  A[Phone] --> B[Laptop]",
+  "```",
+  "",
+  "?? What is 2+2?",
+  "- [x] 4",
+  "- [ ] 5",
+  "?! Basic arithmetic.",
+].join("\n");
+
+const built = await buildShareUrl(
+  { name: "study-notes.md", renderTheme: "technical", content: richMarkdown },
+  baseTestUrl,
+);
+assert.equal(built.ok, true, "Rich markdown share URL builds cleanly");
+assert.equal(built.codec, "v1", "Uses deflate-raw v1 codec when CompressionStream exists");
+assert.equal(built.qrEligible, true, "Short note is eligible for QR code");
+const decoded = await decodeShareHash(built.hash, { validThemes: ["default", "technical", "research"] });
+assert.equal(decoded?.ok, true, "Deflate v1 round-trip decodes cleanly");
+assert.equal(decoded.doc.name, "study-notes.md", "Filename round-trips");
+assert.equal(decoded.doc.renderTheme, "technical", "Render theme round-trips");
+assert.equal(decoded.doc.content, richMarkdown, "Unicode/emoji/math/mermaid/QCM content round-trips losslessly");
+
+const plainBuilt = await buildShareUrl(
+  { name: "plain.md", renderTheme: "unknown-theme", content: "Hello world 🌍" },
+  baseTestUrl,
+  { forceUncompressed: true },
+);
+assert.equal(plainBuilt.codec, "v1u", "Uncompressed fallback uses v1u codec");
+const plainDecoded = await decodeShareHash(plainBuilt.hash, { validThemes: ["default", "technical"] });
+assert.equal(plainDecoded?.ok, true, "v1u fallback decodes cleanly");
+assert.equal(plainDecoded.doc.content, "Hello world 🌍", "v1u content round-trips");
+assert.equal(plainDecoded.doc.renderTheme, "default", "Invalid themes safely fall back to default");
+
+const imageDoc = [
+  "![pic](images/foo.png)",
+  "![inline](data:image/png;base64,AAA)",
+  '<img src="data:image/png;base64,AAA" alt="Plot">',
+  "![ext](https://example.com/a.png)",
+  "```md",
+  "![example](images/keep-in-code.png)",
+  "```",
+].join("\n");
+const preparedImages = prepareMarkdownForShare(imageDoc);
+assert.equal(preparedImages.strippedCount, 3, "Strips local markdown, data-URI markdown, and inline HTML data-URI images");
+assert.match(preparedImages.markdown, /\*\[Image omitted from shared link: pic\]\*/, "Replaces local image with placeholder");
+assert.match(preparedImages.markdown, /\*\[Image omitted from shared link: inline\]\*/, "Replaces inline data-URI image with placeholder");
+assert.match(preparedImages.markdown, /\*\[Image omitted from shared link: Plot\]\*/, "Replaces HTML img tag with placeholder");
+assert.match(preparedImages.markdown, /!\[ext\]\(https:\/\/example\.com\/a\.png\)/, "Keeps external https image untouched");
+assert.match(preparedImages.markdown, /!\[example\]\(images\/keep-in-code\.png\)/, "Keeps image syntax inside fenced code blocks untouched");
+
+// Oversized URL rejection
+let pseudoRandom = 123456789;
+const noiseChars = [];
+for (let i = 0; i < 60000; i++) {
+  pseudoRandom = (pseudoRandom * 1664525 + 1013904223) >>> 0;
+  noiseChars.push(String.fromCharCode(33 + (pseudoRandom % 90)));
+}
+const oversized = await buildShareUrl({ name: "huge.md", content: noiseChars.join("") }, baseTestUrl);
+assert.equal(oversized.ok, false, "Oversized document is rejected");
+assert.equal(oversized.reason, "too-large", "Oversized document reports too-large reason");
+
+// Corrupt / unsupported / remote hashes
+assert.equal(await decodeShareHash(""), null, "Empty hash returns null");
+assert.equal(await decodeShareHash("#other-anchor"), null, "Non-share hash returns null");
+const malformed = await decodeShareHash("#share=v1.!!!");
+assert.equal(malformed.ok, false, "Malformed base64 hash fails cleanly");
+const futureVer = await decodeShareHash("#share=v9.abc");
+assert.equal(futureVer.ok, false, "Unknown version hash fails cleanly");
+assert.equal(futureVer.code, "UNSUPPORTED_VERSION", "Unknown version reports UNSUPPORTED_VERSION");
+const remoteHash = await decodeShareHash("#share=r1.abc123");
+assert.equal(remoteHash.ok, false, "Remote r1 hash fails cleanly when unconfigured");
+assert.equal(remoteHash.code, "REMOTE_UNCONFIGURED", "Remote r1 hash reports REMOTE_UNCONFIGURED");
+
+// Decompression bomb protection (600 KB repetitive string compresses way under 32 KB)
+const bomb = await buildShareUrl({ name: "bomb.md", content: "A".repeat(600 * 1024) }, baseTestUrl);
+assert.equal(bomb.ok, true, "Repetitive 600 KB text compresses below 32 KB URL cap");
+const bombDecoded = await decodeShareHash(bomb.hash);
+assert.equal(bombDecoded.ok, false, "Decompression bomb is rejected");
+assert.equal(bombDecoded.code, "DECOMPRESSED_TOO_LARGE", "Decompression bomb reports DECOMPRESSED_TOO_LARGE");
+
+// QR SVG builder
+const mockQrFactory = () => ({
+  addData() {},
+  make() {},
+  getModuleCount: () => 2,
+  isDark: (r, c) => (r + c) % 2 === 0,
+});
+const qrUrl = buildQrSvgDataUrl("https://itsma3il.github.io/markdown-studio/#share=v1.abc", mockQrFactory);
+assert.ok(qrUrl.startsWith("data:image/svg+xml;charset=utf-8,"), "QR builder outputs SVG data URL");
+assert.match(decodeURIComponent(qrUrl), /<svg[\s\S]*<path d="M/, "QR SVG includes svg and path elements");
+assert.equal(buildQrSvgDataUrl("x".repeat(SHARE_QR_MAX_URL_LENGTH + 1), mockQrFactory), "", "QR builder skips URLs over QR threshold");
 
 console.log("Static regression checks passed.");
