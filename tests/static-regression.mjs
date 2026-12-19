@@ -376,6 +376,7 @@ assert.match(index, /Temporary 10-min drop/, "Short-code modal displays privacy 
 assert.match(index, /Delete after first open/, "Short-code modal displays burn-after-reading toggle");
 assert.match(style, /\.drop-code-value/, "Short-code display is styled");
 assert.match(style, /\.open-code-input/, "Open code input is styled");
+assert.match(style, /input\[type="checkbox"\],\s*input\[type="radio"\]\s*\{[^}]*width:\s*16px/s, "Checkboxes and radios override global 100% input width");
 
 // Crockford Base32 helpers
 assert.equal(normalizeDropCode(" ab-c 23z "), "ABC23Z", "normalizeDropCode uppercases and strips spaces/hyphens");
